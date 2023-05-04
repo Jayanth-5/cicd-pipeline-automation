@@ -1,0 +1,76 @@
+name: Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to roll back'
+        required: true
+        type: choice
+        options: [staging, production]
+      image_tag:
+        description: 'Image tag to roll back to (leave blank for previous stable)'
+        required: false
+        type: string
+      reason:
+        description: 'Reason for rollback (recorded in audit trail)'
+        required: true
+        type: string
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: platform-api
+
+jobs:
+  rollback:
+    name: Rollback ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: ${{ inputs.environment }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ inputs.environment == 'production' && secrets.AWS_PROD_ACCESS_KEY_ID || secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ inputs.environment == 'production' && secrets.AWS_PROD_SECRET_ACCESS_KEY || secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve rollback target
+        id: resolve
+        run: |
+          if [ -n "${{ inputs.image_tag }}" ]; then
+            echo "tag=${{ inputs.image_tag }}" >> $GITHUB_OUTPUT
+          else
+            # Fetch the previous stable task definition from ECS
+            PREV_TAG=$(aws ecs describe-services \
+              --cluster ${{ inputs.environment }}-cluster \
+              --services platform-api \
+              --query 'services[0].taskDefinition' \
+              --output text | xargs aws ecs describe-task-definition \
+              --query 'taskDefinition.containerDefinitions[0].image' \
+              --output text | rev | cut -d: -f1 | rev)
+            echo "tag=${PREV_TAG}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Rollback ECS service
+        run: bash scripts/rollback.sh ${{ inputs.environment }} ${{ steps.resolve.outputs.tag }}
+
+      - name: Verify rollback health
+        run: bash scripts/health-check.sh ${{ vars[format('{0}_URL', inputs.environment)] || 'http://localhost:3000' }} 15 10
+
+      - name: Notify Slack
+        if: always()
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          text: |
+            *Rollback ${{ job.status }}*
+            Environment: `${{ inputs.environment }}`
+            Rolled back to: `${{ steps.resolve.outputs.tag }}`
+            Triggered by: @${{ github.actor }}
+            Reason: ${{ inputs.reason }}
+          webhook_url: ${{ secrets.SLACK_WEBHOOK }}
